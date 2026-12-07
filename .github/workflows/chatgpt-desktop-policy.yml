@@ -1,0 +1,126 @@
+name: Compile StudyLock ChatGPT Desktop policies
+
+on:
+  push:
+    paths:
+      - .github/workflows/chatgpt-desktop-policy.yml
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  compile:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Compile the audit, release, and timed policy files
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module ConfigCI -ErrorAction Stop
+          $policyId = '{5148AE9A-6E2B-4D02-891F-BEDAC22D8549}'
+          $target = '%OSDRIVE%\Program Files\WindowsApps\OpenAI.Codex_*'
+          $batch = [int]$env:GITHUB_RUN_NUMBER
+          if ($batch -lt 1 -or $batch -gt 65534) { throw 'Policy batch number out of range.' }
+
+          # Standalone deny policy. Both Windows signing scenarios retain Microsoft's Allow All pattern.
+          # The sole deny is in user mode, with one trailing wildcard for Windows 10.
+          $template = @'
+          <SiPolicy xmlns="urn:schemas-microsoft-com:sipolicy" PolicyType="Base Policy">
+            <VersionEx>1.0.0.0</VersionEx>
+            <PolicyID>{5148AE9A-6E2B-4D02-891F-BEDAC22D8549}</PolicyID>
+            <BasePolicyID>{5148AE9A-6E2B-4D02-891F-BEDAC22D8549}</BasePolicyID>
+            <PlatformID>{2E07F7E4-194C-4D20-B7C9-6F44A6C5A234}</PlatformID>
+            <Rules>
+              <Rule><Option>Enabled:Unsigned System Integrity Policy</Option></Rule>
+              <Rule><Option>Enabled:UMCI</Option></Rule>
+              <Rule><Option>Enabled:Update Policy No Reboot</Option></Rule>
+              <Rule><Option>Disabled:Script Enforcement</Option></Rule>
+            </Rules>
+            <EKUs />
+            <FileRules>
+              <Allow ID="ID_ALLOW_A_1" FileName="*" />
+              <Allow ID="ID_ALLOW_A_2" FileName="*" />
+            </FileRules>
+            <Signers />
+            <SigningScenarios>
+              <SigningScenario Value="131" ID="ID_SIGNINGSCENARIO_DRIVERS_1" FriendlyName="Kernel mode">
+                <ProductSigners><FileRulesRef><FileRuleRef RuleID="ID_ALLOW_A_1" /></FileRulesRef></ProductSigners>
+              </SigningScenario>
+              <SigningScenario Value="12" ID="ID_SIGNINGSCENARIO_WINDOWS" FriendlyName="User mode">
+                <ProductSigners><FileRulesRef><FileRuleRef RuleID="ID_ALLOW_A_2" /></FileRulesRef></ProductSigners>
+              </SigningScenario>
+            </SigningScenarios>
+            <UpdatePolicySigners />
+            <CiSigners />
+            <HvciOptions>0</HvciOptions>
+            <Settings>
+              <Setting Provider="PolicyInfo" Key="Information" ValueName="Name">
+                <Value><String>StudyLock ChatGPT Desktop</String></Value>
+              </Setting>
+            </Settings>
+          </SiPolicy>
+          '@
+
+          $out = Join-Path $env:GITHUB_WORKSPACE 'chatgpt-desktop-policy'
+          [void][IO.Directory]::CreateDirectory($out)
+          $nsUri = 'urn:schemas-microsoft-com:sipolicy'
+          $ruleId = 'ID_DENY_A_1'
+          $variants = @(
+              @{ stem='audit'; revision=1; mode='audit' }
+              @{ stem='audit-release'; revision=2; mode='release' }
+          )
+          for ($pair = 1; $pair -le 64; $pair++) {
+              $variants += @{ stem=('lock-{0:00}' -f $pair); revision=(2 * $pair + 1); mode='lock' }
+              $variants += @{ stem=('release-{0:00}' -f $pair); revision=(2 * $pair + 2); mode='release' }
+          }
+
+          $files = foreach ($variant in $variants) {
+              [xml]$policy = $template
+              $ns = [Xml.XmlNamespaceManager]::new($policy.NameTable)
+              $ns.AddNamespace('ci', $nsUri)
+              $version = "1.0.$batch.$($variant.revision)"
+              $policy.SelectSingleNode('/ci:SiPolicy/ci:VersionEx', $ns).InnerText = $version
+              if ($variant.mode -ne 'release') {
+                  $rule = $policy.CreateElement('Deny', $nsUri)
+                  $rule.SetAttribute('ID', $ruleId)
+                  $rule.SetAttribute('FilePath', $target)
+                  [void]$policy.SelectSingleNode('/ci:SiPolicy/ci:FileRules', $ns).AppendChild($rule)
+                  $reference = $policy.CreateElement('FileRuleRef', $nsUri)
+                  $reference.SetAttribute('RuleID', $ruleId)
+                  [void]$policy.SelectSingleNode(
+                      '/ci:SiPolicy/ci:SigningScenarios/ci:SigningScenario[@Value="12"]/ci:ProductSigners/ci:FileRulesRef', $ns
+                  ).AppendChild($reference)
+              }
+              if ($variant.mode -eq 'audit') {
+                  $rule = $policy.CreateElement('Rule', $nsUri)
+                  $option = $policy.CreateElement('Option', $nsUri)
+                  $option.InnerText = 'Enabled:Audit Mode'
+                  [void]$rule.AppendChild($option)
+                  [void]$policy.SelectSingleNode('/ci:SiPolicy/ci:Rules', $ns).AppendChild($rule)
+              }
+              $xmlName = $variant.stem + '.xml'
+              $cipName = $variant.stem + '.cip'
+              $xmlPath = Join-Path $out $xmlName
+              $cipPath = Join-Path $out $cipName
+              $policy.Save($xmlPath)
+              ConvertFrom-CIPolicy -XmlFilePath $xmlPath -BinaryFilePath $cipPath | Out-Null
+              if ((Get-Item -LiteralPath $cipPath).Length -le 0) { throw "Empty compilation for $($variant.stem)." }
+              @{
+                  stem = $variant.stem; mode = $variant.mode; version = $version
+                  xml = $xmlName; cip = $cipName
+                  xmlSha256 = (Get-FileHash -LiteralPath $xmlPath -Algorithm SHA256).Hash
+                  cipSha256 = (Get-FileHash -LiteralPath $cipPath -Algorithm SHA256).Hash
+              }
+          }
+          @{
+              policyId = $policyId; target = $target; batch = $batch; pairs = 64; files = @($files)
+          } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $out 'manifest.json') -Encoding UTF8
+
+      - name: Save compiled files for verification
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.0
+        with:
+          name: studylock-chatgpt-desktop-policy
+          path: chatgpt-desktop-policy/
+          if-no-files-found: error
+          retention-days: 7
