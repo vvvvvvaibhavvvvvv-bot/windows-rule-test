@@ -1,0 +1,106 @@
+name: Recompile test rules with only required settings
+
+on:
+  push:
+    paths:
+      - .github/workflows/scope-policy.yml
+  workflow_dispatch:
+
+permissions:
+  actions: read
+
+jobs:
+  compile:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - name: Retrieve the verified build with the same disposable apps
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: '16031152042'
+          run-id: '47753435856'
+          github-token: ${{ github.token }}
+          path: policy-bundle
+
+      - name: Verify inputs and recompile the scoped rules
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'Verify the previous build'
+          trap {
+              $message = $_.Exception.Message.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Host ('::error title=' + $stage + '::' + $message)
+              exit 1
+          }
+
+          $bundle = Join-Path $env:GITHUB_WORKSPACE 'policy-bundle'
+          $expected = [ordered]@{
+              'manifest.json' = 'B9C899F41232E10013B5FDC2A6B7181609C874037F1B12915FFD8E2FFB05A552'
+              '01-audit\Audit.xml' = '6C8AF5A694288014550245AF79EF894C98AAAC148A61A69D9EE182798B53A55E'
+              '02-enforce\Enforce.xml' = 'A9F0B959B37DABD179E3D32B7AF8C3885DA64292160B198BF9A20EDE5728D44B'
+              '03-unlock\Unlock.xml' = '3F4FEBCAC40B737D90B0BF5B031875CCBB0D26EA15A607549D9CB4ABA5DC2855'
+              'fixtures\Target.exe' = '35A6302678234F1C272C1520EF75C46C6B8BB47EFD60B4964CDE34E9782DA482'
+              'fixtures\renamed\DifferentName.exe' = '35A6302678234F1C272C1520EF75C46C6B8BB47EFD60B4964CDE34E9782DA482'
+              'fixtures\Control.exe' = '13695CC0EAF9862E083DE6264E8BFF1904C2FFCA45B042FF813ABFD91B1EB8A1'
+              'fixtures\UpdatedTarget.exe' = 'DB853122472224FC289FBA35C41070E5889B3B3BCC07AE867B3B329DFB99EEC9'
+          }
+          foreach ($file in $expected.GetEnumerator()) {
+              $path = Join-Path $bundle $file.Key
+              if ((Get-FileHash -LiteralPath $path).Hash -cne $file.Value) { throw "Unexpected source file $($file.Key)" }
+          }
+
+          $manifestPath = Join-Path $bundle 'manifest.json'
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          $policyID = $manifest.policyID
+          $commonOptions = @('Enabled:UMCI', 'Enabled:Unsigned System Integrity Policy',
+              'Disabled:Script Enforcement', 'Enabled:Update Policy No Reboot')
+          $variants = @(
+              @{ Folder = '01-audit'; Xml = 'Audit.xml'; Version = '1.1.0.1'; Audit = $true },
+              @{ Folder = '02-enforce'; Xml = 'Enforce.xml'; Version = '1.1.0.2'; Audit = $false },
+              @{ Folder = '03-unlock'; Xml = 'Unlock.xml'; Version = '1.1.0.3'; Audit = $false }
+          )
+
+          $stage = 'Load the Microsoft compiler'
+          Import-Module ConfigCI -ErrorAction Stop
+          $newHashes = foreach ($variant in $variants) {
+              $stage = 'Compile ' + $variant.Xml
+              $folder = Join-Path $bundle $variant.Folder
+              $xmlPath = Join-Path $folder $variant.Xml
+              $document = [xml](Get-Content -LiteralPath $xmlPath -Raw)
+              $ns = New-Object System.Xml.XmlNamespaceManager($document.NameTable)
+              $ns.AddNamespace('ci', 'urn:schemas-microsoft-com:sipolicy')
+              $optionPath = '/ci:SiPolicy/ci:Rules/ci:Rule/ci:Option'
+              $required = @($commonOptions)
+              if ($variant.Audit) { $required += 'Enabled:Audit Mode' }
+              foreach ($node in @($document.SelectNodes($optionPath, $ns))) {
+                  if ($required -cnotcontains $node.InnerText) {
+                      $rule = $node.ParentNode
+                      $null = $rule.ParentNode.RemoveChild($rule)
+                  }
+              }
+              $actual = @($document.SelectNodes($optionPath, $ns) | ForEach-Object { $_.InnerText })
+              if (Compare-Object ($required | Sort-Object) ($actual | Sort-Object) -CaseSensitive) {
+                  throw 'The rule options do not match the intended scope.'
+              }
+              $document.SelectSingleNode('/ci:SiPolicy/ci:VersionEx', $ns).InnerText = $variant.Version
+              $document.Save($xmlPath)
+
+              $name = $policyID + '.cip'
+              $destination = Join-Path $folder $name
+              $temporary = Join-Path $env:RUNNER_TEMP ($variant.Folder + '-' + $name)
+              ConvertFrom-CIPolicy -XmlFilePath $xmlPath -BinaryFilePath $temporary | Out-Null
+              if ((Get-Item -LiteralPath $temporary).Length -le 0) { throw 'ConfigCI wrote an empty policy.' }
+              Copy-Item -LiteralPath $temporary -Destination $destination -Force
+              @{ path = $variant.Folder + '/' + $name; sha256 = (Get-FileHash -LiteralPath $destination).Hash }
+          }
+          $manifest.compiledPolicyFiles = @($newHashes)
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+          Write-Host "Compiled the three scoped policies for $policyID using the same four original fixture files."
+
+      - name: Save the scoped test bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: disposable-windows-policy-final
+          path: policy-bundle/
+          if-no-files-found: error
+          retention-days: 7
