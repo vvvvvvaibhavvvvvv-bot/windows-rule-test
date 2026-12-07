@@ -1,0 +1,186 @@
+name: Compile disposable Windows app rules
+
+on:
+  push:
+    paths:
+      - .github/workflows/compile.yml
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  compile:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - name: Build and examine the test files without applying a policy
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module ConfigCI -ErrorAction Stop
+          $commands = @('New-CIPolicyRule', 'Merge-CIPolicy', 'Set-CIPolicyIdInfo',
+              'Set-CIPolicyVersion', 'Set-RuleOption', 'ConvertFrom-CIPolicy')
+          Get-Command -Name $commands -ErrorAction Stop | Out-Null
+
+          $bundle = Join-Path $env:GITHUB_WORKSPACE 'policy-bundle'
+          $fixtures = Join-Path $bundle 'fixtures'
+          $temporary = Join-Path $env:RUNNER_TEMP ('app-rule-' + [guid]::NewGuid().ToString('N'))
+          $null = New-Item -ItemType Directory -Path $fixtures, $temporary
+          $compiler = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+
+          function New-Marker([string]$Name, [string]$Marker) {
+              $source = Join-Path $temporary ($Name + '.cs')
+              $exe = Join-Path $fixtures ($Name + '.exe')
+              [IO.File]::WriteAllText($source, ('class App { static void Main() { System.Console.WriteLine("' + $Marker + '"); } }'))
+              & $compiler /nologo /optimize+ /target:exe /platform:anycpu "/out:$exe" $source | Out-Host
+              if ($LASTEXITCODE -ne 0) { throw "Compiler failed for $Name" }
+              $result = & $exe
+              if ($LASTEXITCODE -ne 0 -or $result -cne $Marker) { throw "Wrong output from $Name" }
+              $exe
+          }
+
+          $target = New-Marker 'Target' 'Study Rule Test - Target Version 1'
+          $control = New-Marker 'Control' 'Study Rule Test - Unrelated Control'
+          $updated = New-Marker 'UpdatedTarget' 'Study Rule Test - Target Version 2'
+          $null = New-Item -ItemType Directory -Path (Join-Path $fixtures 'renamed')
+          $copy = Join-Path $fixtures 'renamed\DifferentName.exe'
+          Copy-Item -LiteralPath $target -Destination $copy
+          $targetHash = (Get-FileHash -LiteralPath $target).Hash
+          $copyHash = (Get-FileHash -LiteralPath $copy).Hash
+          $controlHash = (Get-FileHash -LiteralPath $control).Hash
+          $updatedHash = (Get-FileHash -LiteralPath $updated).Hash
+          if ($copyHash -ne $targetHash -or (@($targetHash, $controlHash, $updatedHash) | Sort-Object -Unique).Count -ne 3) {
+              throw 'The fixture hashes do not match their intended relationships.'
+          }
+          if ((& $copy) -cne 'Study Rule Test - Target Version 1' -or $LASTEXITCODE -ne 0) {
+              throw 'The renamed fixture failed its baseline launch.'
+          }
+
+          function Read-Policy([string]$Path) {
+              $document = [xml](Get-Content -LiteralPath $Path -Raw)
+              $namespaces = New-Object System.Xml.XmlNamespaceManager($document.NameTable)
+              $namespaces.AddNamespace('ci', 'urn:schemas-microsoft-com:sipolicy')
+              @{ Document = $document; Namespaces = $namespaces }
+          }
+
+          function Get-Options($Policy) {
+              $Policy.Document.SelectNodes('/ci:SiPolicy/ci:Rules/ci:Rule/ci:Option', $Policy.Namespaces) |
+                  ForEach-Object { $_.InnerText }
+          }
+
+          $auditDirectory = Join-Path $bundle '01-audit'
+          $enforceDirectory = Join-Path $bundle '02-enforce'
+          $unlockDirectory = Join-Path $bundle '03-unlock'
+          $null = New-Item -ItemType Directory -Path $auditDirectory, $enforceDirectory, $unlockDirectory
+          $audit = Join-Path $auditDirectory 'Audit.xml'
+          $enforce = Join-Path $enforceDirectory 'Enforce.xml'
+          $unlock = Join-Path $unlockDirectory 'Unlock.xml'
+          $template = Join-Path $env:windir 'schemas\CodeIntegrity\ExamplePolicies\AllowAll.xml'
+          $deny = @(New-CIPolicyRule -Level Hash -DriverFilePath $target -Deny)
+          if ($deny.Count -eq 0) { throw 'ConfigCI produced no test deny rule.' }
+          Merge-CIPolicy -PolicyPaths $template -OutputFilePath $audit -Rules $deny | Out-Null
+          Set-CIPolicyIdInfo -FilePath $audit -PolicyName 'Disposable Study Rule Trial' -ResetPolicyID | Out-Null
+
+          $requiredOptions = [ordered]@{
+              0 = 'Enabled:UMCI'
+              3 = 'Enabled:Audit Mode'
+              6 = 'Enabled:Unsigned System Integrity Policy'
+              11 = 'Disabled:Script Enforcement'
+              16 = 'Enabled:Update Policy No Reboot'
+          }
+          foreach ($entry in $requiredOptions.GetEnumerator()) {
+              if ((Get-Options (Read-Policy $audit)) -notcontains $entry.Value) {
+                  Set-RuleOption -FilePath $audit -Option $entry.Key | Out-Null
+              }
+          }
+          Set-CIPolicyVersion -FilePath $audit -Version '1.0.0.1' | Out-Null
+
+          Copy-Item -LiteralPath $audit -Destination $enforce
+          Set-RuleOption -FilePath $enforce -Option 3 -Delete | Out-Null
+          Set-CIPolicyVersion -FilePath $enforce -Version '1.0.0.2' | Out-Null
+
+          $replacement = Read-Policy $enforce
+          $denyNodes = @($replacement.Document.SelectNodes('/ci:SiPolicy/ci:FileRules/ci:Deny', $replacement.Namespaces))
+          $denyIDs = @($denyNodes | ForEach-Object { $_.GetAttribute('ID') })
+          $references = @($replacement.Document.SelectNodes('//ci:FileRuleRef', $replacement.Namespaces))
+          foreach ($reference in $references) {
+              if ($denyIDs -contains $reference.GetAttribute('RuleID')) {
+                  $null = $reference.ParentNode.RemoveChild($reference)
+              }
+          }
+          foreach ($node in $denyNodes) { $null = $node.ParentNode.RemoveChild($node) }
+          $replacement.Document.Save($unlock)
+          Set-CIPolicyVersion -FilePath $unlock -Version '1.0.0.3' | Out-Null
+
+          $policyID = $null
+          $expectedDenyHashes = @()
+          foreach ($variant in @(
+              @{ Path = $audit; Audit = $true; HasDeny = $true; Version = '1.0.0.1' },
+              @{ Path = $enforce; Audit = $false; HasDeny = $true; Version = '1.0.0.2' },
+              @{ Path = $unlock; Audit = $false; HasDeny = $false; Version = '1.0.0.3' }
+          )) {
+              $policy = Read-Policy $variant.Path
+              $document = $policy.Document
+              $ns = $policy.Namespaces
+              $options = @(Get-Options $policy)
+              foreach ($entry in $requiredOptions.GetEnumerator()) {
+                  $expected = $entry.Key -ne 3 -or $variant.Audit
+                  if (($options -contains $entry.Value) -ne $expected) {
+                      throw "Unexpected option $($entry.Value) in $($variant.Path)"
+                  }
+              }
+
+              $id = [guid]::Parse($document.SiPolicy.PolicyID).ToString('B').ToUpperInvariant()
+              if (-not $policyID) { $policyID = $id }
+              if ($id -ne $policyID -or [guid]::Parse($document.SiPolicy.BasePolicyID) -ne [guid]$policyID -or
+                  $document.SiPolicy.VersionEx -ne $variant.Version) {
+                  throw 'Unexpected identity or version in a policy variant.'
+              }
+
+              $allows = @($document.SelectNodes('/ci:SiPolicy/ci:FileRules/ci:Allow[@FileName="*"]', $ns) |
+                  ForEach-Object { $_.GetAttribute('ID') })
+              foreach ($scenario in @('12', '131')) {
+                  $allowHere = @($document.SelectNodes("//ci:SigningScenario[@Value='$scenario']//ci:FileRuleRef", $ns) |
+                      Where-Object { $allows -contains $_.GetAttribute('RuleID') })
+                  if ($allowHere.Count -eq 0) { throw "Allow-all rule missing for signing scenario $scenario." }
+              }
+
+              $denies = @($document.SelectNodes('/ci:SiPolicy/ci:FileRules/ci:Deny', $ns))
+              if (($denies.Count -gt 0) -ne $variant.HasDeny -or $document.SelectNodes('//ci:DeniedSigner', $ns).Count -gt 0) {
+                  throw 'Unexpected deny rules.'
+              }
+              $hashes = @($denies | ForEach-Object {
+                  $hash = $_.GetAttribute('Hash')
+                  if ($hash -notmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') { throw 'Expected a file hash for each deny.' }
+                  $hash
+              } | Sort-Object)
+              if ($variant.Audit) { $expectedDenyHashes = $hashes }
+              if ($variant.HasDeny -and ($hashes -join ',') -ne ($expectedDenyHashes -join ',')) {
+                  throw 'The audit and enforcement variants use different hashes.'
+              }
+
+              $binary = Join-Path (Split-Path -Parent $variant.Path) ($id + '.cip')
+              ConvertFrom-CIPolicy -XmlFilePath $variant.Path -BinaryFilePath $binary | Out-Null
+              if ((Get-Item -LiteralPath $binary).Length -le 0) { throw 'ConfigCI wrote an empty policy.' }
+          }
+
+          [ordered]@{
+              policyID = $policyID
+              sha256Target = $targetHash
+              sha256RenamedCopy = $copyHash
+              sha256Control = $controlHash
+              sha256UpdatedTarget = $updatedHash
+              denyPolicyHashes = $expectedDenyHashes
+              compiledPolicyFiles = @(Get-ChildItem -Path (Join-Path $bundle '*\*.cip') | ForEach-Object {
+                  @{ path = $_.Directory.Name + '/' + $_.Name; sha256 = (Get-FileHash -LiteralPath $_.FullName).Hash }
+              })
+          } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $bundle 'manifest.json') -Encoding UTF8
+          Write-Host "BASELINE PASS. Compiled and checked audit, enforce, and unlock variants for $policyID."
+
+      - name: Save the generated fixture and compiled policy files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: disposable-windows-policy-fixture
+          path: policy-bundle/
+          if-no-files-found: error
+          retention-days: 7
