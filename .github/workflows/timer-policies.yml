@@ -1,0 +1,71 @@
+name: Compile the two-minute timer policy pair
+
+on:
+  push:
+    paths:
+      - .github/workflows/timer-policies.yml
+  workflow_dispatch:
+
+permissions:
+  actions: read
+
+jobs:
+  compile:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - name: Retrieve the verified policy sources
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: '16031274113'
+          run-id: '47755083503'
+          github-token: ${{ github.token }}
+          path: previous-policy
+
+      - name: Recompile the same lock and release rules with higher versions
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'Load ConfigCI'
+          trap {
+              $message = $_.Exception.Message.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Host ('::error title=' + $stage + '::' + $message)
+              exit 1
+          }
+          Import-Module ConfigCI -ErrorAction Stop
+          $policyID = '{B99A328E-ADFB-4EC9-8800-77A2C9940ED4}'
+          $source = Join-Path $env:GITHUB_WORKSPACE 'previous-policy'
+          $destination = Join-Path $env:GITHUB_WORKSPACE 'timer-policies'
+          $variants = @(
+              @{ Name = 'lock'; Source = '02-enforce\Enforce.xml'; Version = '1.1.0.4'; Hash = '35785E90A40CA9DE867139A82BB0272BAA788890728D830AB80BB89E13360B5A' },
+              @{ Name = 'release'; Source = '03-unlock\Unlock.xml'; Version = '1.1.0.5'; Hash = '2416C1D95217CB75AAD1C5D4F4E07A1E40D082B630FA2B08125B0DE1E4AB1D6F' }
+          )
+          $files = foreach ($variant in $variants) {
+              $stage = 'Compile ' + $variant.Name
+              $inputPath = Join-Path $source $variant.Source
+              if ((Get-FileHash -LiteralPath $inputPath).Hash -cne $variant.Hash) { throw 'Unexpected source policy.' }
+              $document = [xml](Get-Content -LiteralPath $inputPath -Raw)
+              $ns = New-Object System.Xml.XmlNamespaceManager($document.NameTable)
+              $ns.AddNamespace('ci', 'urn:schemas-microsoft-com:sipolicy')
+              $idNode = $document.SelectSingleNode('/ci:SiPolicy/ci:PolicyID', $ns)
+              if ($idNode.InnerText -cne $policyID) { throw 'Unexpected policy ID.' }
+              $document.SelectSingleNode('/ci:SiPolicy/ci:VersionEx', $ns).InnerText = $variant.Version
+              $folder = Join-Path $destination $variant.Name
+              $null = New-Item -ItemType Directory -Path $folder
+              $xml = Join-Path $folder ($variant.Name + '.xml')
+              $binary = Join-Path $folder ($policyID + '.cip')
+              $document.Save($xml)
+              ConvertFrom-CIPolicy -XmlFilePath $xml -BinaryFilePath $binary | Out-Null
+              if ((Get-Item -LiteralPath $binary).Length -le 0) { throw 'Empty compiled policy.' }
+              @{ path = $variant.Name + '/' + $policyID + '.cip'; sha256 = (Get-FileHash -LiteralPath $binary).Hash; version = $variant.Version }
+          }
+          @{ policyID = $policyID; files = @($files) } | ConvertTo-Json -Depth 5 |
+              Set-Content -LiteralPath (Join-Path $destination 'manifest.json') -Encoding UTF8
+
+      - name: Save the compiled policy pair
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: studyproof-timer-policies
+          path: timer-policies/
+          if-no-files-found: error
+          retention-days: 7
