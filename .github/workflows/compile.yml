@@ -17,11 +17,18 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
+          $stage = 'Load the Microsoft compiler'
+          trap {
+              $message = $_.Exception.Message.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Host ('::error title=' + $stage + '::' + $message)
+              exit 1
+          }
           Import-Module ConfigCI -ErrorAction Stop
-          $commands = @('New-CIPolicyRule', 'Merge-CIPolicy', 'Set-CIPolicyIdInfo',
+          $commands = @('New-CIPolicy', 'Set-CIPolicyIdInfo',
               'Set-CIPolicyVersion', 'Set-RuleOption', 'ConvertFrom-CIPolicy')
           Get-Command -Name $commands -ErrorAction Stop | Out-Null
 
+          $stage = 'Build and run the disposable targets'
           $bundle = Join-Path $env:GITHUB_WORKSPACE 'policy-bundle'
           $fixtures = Join-Path $bundle 'fixtures'
           $temporary = Join-Path $env:RUNNER_TEMP ('app-rule-' + [guid]::NewGuid().ToString('N'))
@@ -76,9 +83,38 @@ jobs:
           $enforce = Join-Path $enforceDirectory 'Enforce.xml'
           $unlock = Join-Path $unlockDirectory 'Unlock.xml'
           $template = Join-Path $env:windir 'schemas\CodeIntegrity\ExamplePolicies\AllowAll.xml'
-          $deny = @(New-CIPolicyRule -Level Hash -DriverFilePath $target -Deny)
-          if ($deny.Count -eq 0) { throw 'ConfigCI produced no test deny rule.' }
-          Merge-CIPolicy -PolicyPaths $template -OutputFilePath $audit -Rules $deny | Out-Null
+
+          $stage = 'Scan the sole disposable target for rule hashes'
+          $scanDirectory = Join-Path $temporary 'target-only'
+          $null = New-Item -ItemType Directory -Path $scanDirectory
+          Copy-Item -LiteralPath $target -Destination $scanDirectory
+          $scanXML = Join-Path $temporary 'TargetHashes.xml'
+          New-CIPolicy -ScanPath $scanDirectory -FilePath $scanXML -Level Hash -UserPEs -NoScript -MultiplePolicyFormat | Out-Null
+          $scanPolicy = Read-Policy $scanXML
+          $scanHashes = @($scanPolicy.Document.SelectNodes('/ci:SiPolicy/ci:FileRules/ci:Allow[@Hash]', $scanPolicy.Namespaces) |
+              ForEach-Object { $_.GetAttribute('Hash') } | Sort-Object -Unique)
+          if ($scanHashes.Count -eq 0) { throw 'ConfigCI found no file hashes in the isolated target folder.' }
+
+          $stage = 'Create a policy with user-mode hash denials'
+          $trial = Read-Policy $template
+          $policyXML = $trial.Document
+          $namespace = $policyXML.DocumentElement.NamespaceURI
+          $fileRules = $policyXML.SelectSingleNode('/ci:SiPolicy/ci:FileRules', $trial.Namespaces)
+          $userRuleRefs = $policyXML.SelectSingleNode('//ci:SigningScenario[@Value="12"]/ci:ProductSigners/ci:FileRulesRef', $trial.Namespaces)
+          $index = 1000
+          foreach ($hash in $scanHashes) {
+              $ruleID = 'ID_DENY_A_' + $index
+              $index++
+              $rule = $policyXML.CreateElement('Deny', $namespace)
+              $rule.SetAttribute('ID', $ruleID)
+              $rule.SetAttribute('FriendlyName', 'Disposable target hash')
+              $rule.SetAttribute('Hash', $hash)
+              $null = $fileRules.AppendChild($rule)
+              $reference = $policyXML.CreateElement('FileRuleRef', $namespace)
+              $reference.SetAttribute('RuleID', $ruleID)
+              $null = $userRuleRefs.AppendChild($reference)
+          }
+          $policyXML.Save($audit)
           Set-CIPolicyIdInfo -FilePath $audit -PolicyName 'Disposable Study Rule Trial' -ResetPolicyID | Out-Null
 
           $requiredOptions = [ordered]@{
@@ -119,6 +155,7 @@ jobs:
               @{ Path = $enforce; Audit = $false; HasDeny = $true; Version = '1.0.0.2' },
               @{ Path = $unlock; Audit = $false; HasDeny = $false; Version = '1.0.0.3' }
           )) {
+              $stage = 'Check and compile ' + (Split-Path -Leaf $variant.Path)
               $policy = Read-Policy $variant.Path
               $document = $policy.Document
               $ns = $policy.Namespaces
