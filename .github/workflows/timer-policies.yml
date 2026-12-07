@@ -36,9 +36,14 @@ jobs:
           $policyID = '{B99A328E-ADFB-4EC9-8800-77A2C9940ED4}'
           $source = Join-Path $env:GITHUB_WORKSPACE 'previous-policy'
           $destination = Join-Path $env:GITHUB_WORKSPACE 'timer-policies'
+          # This workflow's first run used revisions 4 and 5. Each new run gets the next pair.
+          $runNumber = [int]$env:GITHUB_RUN_NUMBER
+          if ($runNumber -lt 1 -or $runNumber -gt 32766) { throw 'The policy revision counter is outside the supported range.' }
+          $lockRevision = $runNumber * 2 + 2
+          $releaseRevision = $lockRevision + 1
           $variants = @(
-              @{ Name = 'lock'; Source = '02-enforce\Enforce.xml'; Version = '1.1.0.4'; Hash = '35785E90A40CA9DE867139A82BB0272BAA788890728D830AB80BB89E13360B5A' },
-              @{ Name = 'release'; Source = '03-unlock\Unlock.xml'; Version = '1.1.0.5'; Hash = '2416C1D95217CB75AAD1C5D4F4E07A1E40D082B630FA2B08125B0DE1E4AB1D6F' }
+              @{ Name = 'lock'; Source = '02-enforce\Enforce.xml'; Version = "1.1.0.$lockRevision"; Hash = '35785E90A40CA9DE867139A82BB0272BAA788890728D830AB80BB89E13360B5A' },
+              @{ Name = 'release'; Source = '03-unlock\Unlock.xml'; Version = "1.1.0.$releaseRevision"; Hash = '2416C1D95217CB75AAD1C5D4F4E07A1E40D082B630FA2B08125B0DE1E4AB1D6F' }
           )
           $files = foreach ($variant in $variants) {
               $stage = 'Compile ' + $variant.Name
